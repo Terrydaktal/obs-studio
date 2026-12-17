@@ -160,6 +160,13 @@
        </layout>
       </item>
       <item>
+       <widget class="QPushButton" name="showRecordingInFolderButton">
+        <property name="text">
+         <string>Basic.Main.ShowRecordingInFolder</string>
+        </property>
+       </widget>
+      </item>
+      <item>
        <layout class="QHBoxLayout" name="replayBufferLayout">
         <property name="spacing">
          <number>2</number>

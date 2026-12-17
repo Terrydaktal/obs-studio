@@ -26,6 +26,7 @@
 
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QProcess>
 
 void OBSBasic::on_actionShow_Recordings_triggered()
 {
@@ -37,6 +38,70 @@ void OBSBasic::on_actionShow_Recordings_triggered()
 	const char *path = strcmp(mode, "Advanced") ? config_get_string(activeConfiguration, "SimpleOutput", "FilePath")
 						    : adv_path;
 	QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+void OBSBasic::SetLastSavedRecording(const QString &path)
+{
+	const QFileInfo file(path);
+	if (!file.isFile()) {
+		return;
+	}
+
+	disconnect(recordingRemuxConnection);
+	lastSavedRecordingPath = file.absoluteFilePath();
+	emit LastSavedRecordingChanged(lastSavedRecordingPath);
+}
+
+void OBSBasic::ShowLastRecordingInFolder()
+{
+	if (lastSavedRecordingPath.isEmpty() || RecordingActive()) {
+		return;
+	}
+
+	const QFileInfo file(lastSavedRecordingPath);
+	if (!file.isFile()) {
+		disconnect(recordingRemuxConnection);
+		lastSavedRecordingPath.clear();
+		emit LastSavedRecordingChanged(lastSavedRecordingPath);
+		ShowStatusBarMessage(QTStr("Basic.Main.RecordingFileMissing").arg(file.filePath()));
+		return;
+	}
+
+	const QUrl folder = QUrl::fromLocalFile(file.absolutePath());
+	const auto openFolder = [this, folder] {
+		if (!QDesktopServices::openUrl(folder)) {
+			ShowStatusBarMessage(QTStr("Basic.Main.RecordingFolderOpenFailed").arg(folder.toLocalFile()));
+		}
+	};
+
+#if defined(Q_OS_LINUX)
+	auto *query = new QProcess(this);
+	connect(query, &QProcess::finished, this,
+		[query, folder, file, openFolder](int code, QProcess::ExitStatus status) {
+			const QByteArray handler = query->readAllStandardOutput().trimmed();
+			query->deleteLater();
+			if (status == QProcess::NormalExit && code == 0 && handler == "pcmanfm.desktop") {
+				// The PCManFM fork reads the selection query from its original argument.
+				// A generic desktop URL launcher can strip the query from a file URL.
+				const QByteArray target =
+					folder.toEncoded() + "?select=" + QUrl::toPercentEncoding(file.fileName());
+				if (QProcess::startDetached("pcmanfm", {QString::fromUtf8(target)})) {
+					return;
+				}
+			}
+			openFolder();
+		});
+	connect(query, &QProcess::errorOccurred, this, [query, openFolder](QProcess::ProcessError error) {
+		if (error == QProcess::FailedToStart) {
+			query->deleteLater();
+			openFolder();
+		}
+	});
+	QTimer::singleShot(2000, query, &QProcess::kill);
+	query->start("xdg-mime", {"query", "default", "inode/directory"});
+#else
+	openFolder();
+#endif
 }
 
 #define RECORDING_START "==== Recording Start ==============================================="
@@ -104,6 +169,10 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 	}
 
 	OBSRemux *remux = new OBSRemux(QT_TO_UTF8(path), this, true);
+	if (fi.absoluteFilePath() == lastSavedRecordingPath) {
+		recordingRemuxConnection =
+			connect(remux, &OBSRemux::AutoRemuxSucceeded, this, &OBSBasic::SetLastSavedRecording);
+	}
 	if (!no_show) {
 		remux->show();
 	}
@@ -234,12 +303,10 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 
 	} else if (code != OBS_OUTPUT_SUCCESS && !isVisible()) {
 		SysTrayNotify(QTStr("Output.RecordError.Msg"), QSystemTrayIcon::Warning);
-	} else if (code == OBS_OUTPUT_SUCCESS) {
-		if (outputHandler) {
-			std::string path = outputHandler->lastRecordingPath;
-			QString str = QTStr("Basic.StatusBar.RecordingSavedTo");
-			ShowStatusBarMessage(str.arg(QT_UTF8(path.c_str())));
-		}
+	} else if (code == OBS_OUTPUT_SUCCESS && outputHandler && !IsFFmpegOutputToURL()) {
+		const QString path = QString::fromStdString(outputHandler->lastRecordingPath);
+		SetLastSavedRecording(path);
+		ShowStatusBarMessage(QTStr("Basic.StatusBar.RecordingSavedTo").arg(path));
 	}
 
 	OnEvent(OBS_FRONTEND_EVENT_RECORDING_STOPPED);
@@ -255,6 +322,7 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 
 void OBSBasic::RecordingFileChanged(QString lastRecordingPath)
 {
+	SetLastSavedRecording(lastRecordingPath);
 	QString str = QTStr("Basic.StatusBar.RecordingSavedTo");
 	ShowStatusBarMessage(str.arg(lastRecordingPath));
 

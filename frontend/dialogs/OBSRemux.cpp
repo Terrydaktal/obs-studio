@@ -300,6 +300,9 @@ void OBSRemux::remuxFinished(bool success)
 
 		OBSBasic *main = OBSBasic::Get();
 		main->ShowStatusBarMessage(QTStr("Basic.StatusBar.AutoRemuxedTo").arg(autoRemuxFile));
+		if (success) {
+			emit AutoRemuxSucceeded(autoRemuxFile);
+		}
 	}
 
 	remuxNextEntry();

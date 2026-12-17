@@ -24,6 +24,7 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	connect(
 		ui->recordButton, &QPushButton::clicked, this, [this]() { emit this->RecordButtonClicked(); },
 		Qt::DirectConnection);
+	connect(ui->showRecordingInFolderButton, &QPushButton::clicked, main, &OBSBasic::ShowLastRecordingInFolder);
 	connect(
 		ui->pauseRecordButton, &QPushButton::clicked, this, [this]() { emit this->PauseRecordButtonClicked(); },
 		Qt::DirectConnection);
@@ -60,6 +61,7 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	/* Set up default visibility */
 	ui->broadcastButton->setVisible(false);
 	ui->pauseRecordButton->setVisible(false);
+	ui->showRecordingInFolderButton->hide();
 	ui->replayBufferButton->setVisible(false);
 	ui->saveReplayButton->setVisible(false);
 	ui->virtualCamButton->setVisible(false);
@@ -81,6 +83,10 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	connect(main, &OBSBasic::RecordingUnpaused, this, &OBSBasicControls::RecordingUnpaused);
 	connect(main, &OBSBasic::RecordingStopping, this, &OBSBasicControls::RecordingStopping);
 	connect(main, &OBSBasic::RecordingStopped, this, &OBSBasicControls::RecordingStopped);
+	connect(main, &OBSBasic::LastSavedRecordingChanged, this, [this](const QString &path) {
+		ui->showRecordingInFolderButton->setToolTip(path);
+		ui->showRecordingInFolderButton->setVisible(!path.isEmpty());
+	});
 
 	connect(main, &OBSBasic::ReplayBufStarted, this, &OBSBasicControls::ReplayBufferStarted);
 	connect(main, &OBSBasic::ReplayBufStopping, this, &OBSBasicControls::ReplayBufferStopping);
@@ -181,6 +187,7 @@ void OBSBasicControls::RecordingStarted(bool pausable)
 {
 	setClasses(ui->recordButton, "state-active");
 	ui->recordButton->setText(QTStr("Basic.Main.StopRecording"));
+	ui->showRecordingInFolderButton->setEnabled(false);
 
 	if (pausable) {
 		ui->pauseRecordButton->setVisible(pausable);
@@ -219,6 +226,7 @@ void OBSBasicControls::RecordingStopped()
 {
 	setClasses(ui->recordButton, "");
 	ui->recordButton->setText(QTStr("Basic.Main.StartRecording"));
+	ui->showRecordingInFolderButton->setEnabled(true);
 
 	ui->pauseRecordButton->setVisible(false);
 }

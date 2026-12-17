@@ -68,5 +68,6 @@ public slots:
 	void clearAll();
 
 signals:
+	void AutoRemuxSucceeded(const QString &path);
 	void remux(const QString &source, const QString &target);
 };

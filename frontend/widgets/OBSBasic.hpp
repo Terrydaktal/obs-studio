@@ -1006,8 +1006,11 @@ private:
 	bool recordingStarted = false;
 	bool isRecordingPausable = false;
 	bool recordingPaused = false;
+	QString lastSavedRecordingPath;
+	QMetaObject::Connection recordingRemuxConnection;
 
 	void AutoRemux(QString input, bool no_show = false);
+	void SetLastSavedRecording(const QString &path);
 	void UpdateIsRecordingPausable();
 
 	bool LowDiskSpace();
@@ -1025,6 +1028,7 @@ private slots:
 public slots:
 	void StartRecording();
 	void StopRecording();
+	void ShowLastRecordingInFolder();
 
 	void RecordingStart();
 	void RecordStopping();
@@ -1045,6 +1049,7 @@ signals:
 	void RecordingUnpaused();
 	void RecordingStopping();
 	void RecordingStopped();
+	void LastSavedRecordingChanged(const QString &path);
 
 	/* -------------------------------------
 	 * MARK: - OBSBasic_ReplayBuffer

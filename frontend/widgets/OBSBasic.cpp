@@ -60,6 +60,7 @@
 #include <QThread>
 #include <QWidgetAction>
 
+#include <cstdlib>
 #include <mutex>
 #ifdef _WIN32
 #include <sstream>
@@ -1845,6 +1846,11 @@ void OBSBasic::GetFPSCommon(uint32_t &num, uint32_t &den) const
 		den = 1001;
 	} else if (strcmp(val, "60") == 0) {
 		num = 60;
+		den = 1;
+	} else if (strcmp(val, "75") == 0 || strcmp(val, "90") == 0 || strcmp(val, "100") == 0 ||
+		   strcmp(val, "120") == 0 || strcmp(val, "144") == 0 || strcmp(val, "165") == 0 ||
+		   strcmp(val, "180") == 0 || strcmp(val, "240") == 0) {
+		num = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
 		den = 1;
 	} else {
 		num = 30;

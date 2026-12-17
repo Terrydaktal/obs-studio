@@ -1,5 +1,7 @@
 add_library(libobs-version OBJECT)
 add_library(OBS::libobs-version ALIAS libobs-version)
+include(${CMAKE_SOURCE_DIR}/cmake/ForkVersion.cmake)
+fork_version_target(libobs-version)
 
 configure_file(obsversion.c.in obsversion.c @ONLY)
 

@@ -49,3 +49,26 @@ build-aux/flatpak-github-action-modified-*
 
 # Exclude CMake build number cache
 /cmake/.CMakeBuildNumber
+
+# Fork version/build outputs (source identity lives in FORK-*).
+!/FORK-BASE
+!/FORK-VERSION
+!/FORK-VERSIONING.md
+!/fork-version.h.in
+!/scripts
+!/tests
+/build/
+/BUILD-VERSION
+/BUILD-ID
+/SOURCE-VERSION
+/SOURCE-COMMIT
+/SOURCE-FILES
+/SOURCE-SHA256SUMS
+__pycache__/
+
+# Generated fork provenance and Python bytecode.
+/SOURCE-VERSION.json
+/BUILD-VERSION.json
+
+# Maintained history evidence is source, not generated JSON.
+!/FORK-HISTORY.json

@@ -1,5 +1,6 @@
 #include <obsversion.h>
+#include "fork-version.h"
 
-const char *OBS_VERSION = "@OBS_VERSION@";
+const char *OBS_VERSION = FORK_VERSION_STRING;
 const char *OBS_VERSION_CANONICAL = "@OBS_VERSION_CANONICAL@";
-const char *OBS_COMMIT = "@OBS_COMMIT@";
+const char *OBS_COMMIT = FORK_SOURCE_COMMIT;

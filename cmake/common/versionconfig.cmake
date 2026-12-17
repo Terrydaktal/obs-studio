@@ -5,6 +5,14 @@ include_guard(GLOBAL)
 set(_obs_version ${_obs_default_version})
 set(_obs_version_canonical ${_obs_default_version})
 
+# The fork has an explicit upstream baseline, including in Git-free exports.
+# Keep its numeric ABI version separate from the generated public build label.
+if(NOT DEFINED OBS_VERSION_OVERRIDE)
+  file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../../FORK-VERSION" _fork_version LIMIT_COUNT 1)
+  string(REGEX REPLACE "-fork.*$" "" OBS_VERSION_OVERRIDE "${_fork_version}")
+  unset(_fork_version)
+endif()
+
 # Attempt to automatically discover expected OBS version
 if(NOT DEFINED OBS_VERSION_OVERRIDE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
   execute_process(

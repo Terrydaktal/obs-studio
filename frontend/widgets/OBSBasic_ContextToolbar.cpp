@@ -28,6 +28,7 @@
 #include <components/GameCaptureToolbar.hpp>
 #include <components/ImageSourceToolbar.hpp>
 #include <components/MediaControls.hpp>
+#include <components/PipeWireCaptureToolbar.hpp>
 #include <components/TextSourceToolbar.hpp>
 #include <components/WindowCaptureToolbar.hpp>
 
@@ -226,6 +227,8 @@ void OBSBasic::UpdateContextBar(bool force)
 			} else if (strcmp(id, "text_ft2_source") == 0 || strcmp(id, "text_gdiplus") == 0) {
 				TextSourceToolbar *c = new TextSourceToolbar(ui->emptySpace, source);
 				ui->emptySpace->layout()->addWidget(c);
+			} else if (PipeWireCapture::GetStatus(source) != PipeWireCapture::Status::Unsupported) {
+				ui->emptySpace->layout()->addWidget(new PipeWireCaptureToolbar(ui->emptySpace, source));
 			}
 		} else if (contextBarSize == ContextBarSize_Minimized) {
 			ClearContextBar();

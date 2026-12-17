@@ -4,6 +4,11 @@
 #include <utility/SimpleOutput.hpp>
 #include <widgets/OBSBasic.hpp>
 
+#include <QFileInfo>
+#include <QLocale>
+#include <QPromise>
+#include <QThreadPool>
+
 #include "moc_OBSBasicStatusBar.cpp"
 
 static constexpr int bitrateUpdateSeconds = 2;
@@ -46,6 +51,18 @@ OBSBasicStatusBar::OBSBasicStatusBar(QWidget *parent)
 	messageTimer = new QTimer(this);
 	messageTimer->setSingleShot(true);
 	connect(messageTimer, &QTimer::timeout, this, &OBSBasicStatusBar::clearMessage);
+
+	connect(&recordingSizeWatcher, &QFutureWatcher<qint64>::finished, this, [this] {
+		sizeQueryPending = false;
+		if (sizeQueryGeneration != recordingFileGeneration) {
+			RequestRecordingFileSize();
+			return;
+		}
+
+		const auto result = recordingSizeWatcher.future();
+		recordingFileSize = result.resultCount() ? result.result() : -1;
+		UpdateRecordTimeLabel();
+	});
 
 	clearMessage();
 }
@@ -366,7 +383,9 @@ void OBSBasicStatusBar::UpdateRecordTime()
 		streamPauseIconToggle = !streamPauseIconToggle;
 	}
 
+	UpdateRecordingPayloadSize();
 	UpdateRecordTimeLabel();
+	RequestRecordingFileSize();
 }
 
 void OBSBasicStatusBar::UpdateRecordTimeLabel()
@@ -380,8 +399,61 @@ void OBSBasicStatusBar::UpdateRecordTimeLabel()
 	if (os_atomic_load_bool(&recording_paused)) {
 		text += QStringLiteral(" (PAUSED)");
 	}
+	const bool estimated = recordingPayloadSize > recordingFileSize;
+	const qint64 bytes = estimated ? recordingPayloadSize : recordingFileSize;
+	if (bytes >= 0) {
+		text += QStringLiteral(" · ");
+		if (bytes == 0) {
+			text += QTStr("Basic.StatusBar.RecordingBuffering");
+		} else {
+			if (estimated) {
+				text += QStringLiteral("≈");
+			}
+			text += QLocale().formattedDataSize(bytes, 1);
+		}
+	}
 
 	statusWidget->ui->recordTime->setText(text);
+}
+
+void OBSBasicStatusBar::UpdateRecordingPayloadSize()
+{
+	if (recordingFilePath.isEmpty() || !recordOutput) {
+		return;
+	}
+	OBSOutput output = OBSGetStrongRef(recordOutput);
+	if (!output) {
+		return;
+	}
+
+	calldata_t data = {};
+	calldata_set_string(&data, "path", QT_TO_UTF8(recordingFilePath));
+	long long bytes;
+	if (proc_handler_call(obs_output_get_proc_handler(output), "get_current_file_payload", &data) &&
+	    calldata_get_int(&data, "bytes", &bytes)) {
+		recordingPayloadSize = bytes;
+	}
+	calldata_free(&data);
+}
+
+void OBSBasicStatusBar::RequestRecordingFileSize()
+{
+	if (recordingFilePath.isEmpty() || sizeQueryPending) {
+		return;
+	}
+
+	// Measure this file on disk, not the output's accumulated packet bytes.
+	// Keep filesystem access off the UI thread and allow only one outstanding stat.
+	sizeQueryPending = true;
+	sizeQueryGeneration = recordingFileGeneration;
+	QPromise<qint64> promise;
+	promise.start();
+	recordingSizeWatcher.setFuture(promise.future());
+	QThreadPool::globalInstance()->start([path = recordingFilePath, promise = std::move(promise)]() mutable {
+		const QFileInfo file(path);
+		promise.addResult(file.isFile() ? file.size() : -1);
+		promise.finish();
+	});
 }
 
 void OBSBasicStatusBar::UpdateDroppedFrames()
@@ -610,18 +682,31 @@ void OBSBasicStatusBar::StreamStopped()
 	}
 }
 
-void OBSBasicStatusBar::RecordingStarted(obs_output_t *output)
+void OBSBasicStatusBar::RecordingStarted(obs_output_t *output, const QString &filePath)
 {
 	recordOutput = OBSGetWeakRef(output);
 	UpdateRecordingEncoder();
 	Activate();
+	SetRecordingFilePath(filePath);
 }
 
 void OBSBasicStatusBar::RecordingStopped()
 {
 	recordOutput = nullptr;
+	SetRecordingFilePath({});
 	UpdateRecordingEncoder();
 	Deactivate();
+}
+
+void OBSBasicStatusBar::SetRecordingFilePath(const QString &filePath)
+{
+	recordingFilePath = recordOutput ? filePath : QString{};
+	recordingFileSize = -1;
+	recordingPayloadSize = -1;
+	++recordingFileGeneration;
+	UpdateRecordingPayloadSize();
+	UpdateRecordTimeLabel();
+	RequestRecordingFileSize();
 }
 
 void OBSBasicStatusBar::RecordingPaused()

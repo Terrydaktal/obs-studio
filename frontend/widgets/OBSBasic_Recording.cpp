@@ -235,7 +235,13 @@ void OBSBasic::StopRecording()
 void OBSBasic::RecordingStart()
 {
 	recordingCpuPriority.SetRecording(true);
-	ui->statusbar->RecordingStarted(outputHandler->fileOutput);
+	QString recordingFilePath;
+	if (!IsFFmpegOutputToURL()) {
+		OBSDataAutoRelease settings = obs_output_get_settings(outputHandler->fileOutput);
+		const bool customFFmpeg = qstrcmp(obs_output_get_id(outputHandler->fileOutput), "ffmpeg_output") == 0;
+		recordingFilePath = QString::fromUtf8(obs_data_get_string(settings, customFFmpeg ? "url" : "path"));
+	}
+	ui->statusbar->RecordingStarted(outputHandler->fileOutput, recordingFilePath);
 	emit RecordingStarted(isRecordingPausable);
 
 	if (sysTrayRecord) {
@@ -321,8 +327,9 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 	OnDeactivate();
 }
 
-void OBSBasic::RecordingFileChanged(QString lastRecordingPath)
+void OBSBasic::RecordingFileChanged(QString lastRecordingPath, QString nextRecordingPath)
 {
+	ui->statusbar->SetRecordingFilePath(nextRecordingPath);
 	SetLastSavedRecording(lastRecordingPath);
 	QString str = QTStr("Basic.StatusBar.RecordingSavedTo");
 	ShowStatusBarMessage(str.arg(lastRecordingPath));

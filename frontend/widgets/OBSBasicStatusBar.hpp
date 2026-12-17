@@ -4,6 +4,7 @@
 
 #include <obs.hpp>
 
+#include <QFutureWatcher>
 #include <QPointer>
 #include <QStatusBar>
 
@@ -29,6 +30,13 @@ private:
 	int retries = 0;
 	int totalStreamSeconds = 0;
 	int totalRecordSeconds = 0;
+	QString recordingFilePath;
+	qint64 recordingFileSize = -1;
+	qint64 recordingPayloadSize = -1;
+	QFutureWatcher<qint64> recordingSizeWatcher;
+	uint64_t recordingFileGeneration = 0;
+	uint64_t sizeQueryGeneration = 0;
+	bool sizeQueryPending = false;
 
 	int reconnectTimeout = 0;
 
@@ -73,6 +81,8 @@ private:
 	void UpdateStreamTime();
 	void UpdateRecordTime();
 	void UpdateRecordTimeLabel();
+	void UpdateRecordingPayloadSize();
+	void RequestRecordingFileSize();
 	void UpdateDroppedFrames();
 	void UpdateRecordingEncoder();
 
@@ -99,8 +109,9 @@ public:
 	void StreamDelayStopping(int sec);
 	void StreamStarted(obs_output_t *output);
 	void StreamStopped();
-	void RecordingStarted(obs_output_t *output);
+	void RecordingStarted(obs_output_t *output, const QString &filePath);
 	void RecordingStopped();
+	void SetRecordingFilePath(const QString &filePath);
 	void RecordingPaused();
 	void RecordingUnpaused();
 

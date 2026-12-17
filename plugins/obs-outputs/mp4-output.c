@@ -203,6 +203,21 @@ static void split_file_proc(void *data, calldata_t *cd)
 	os_atomic_set_bool(&out->manual_split, true);
 }
 
+static void get_current_file_payload(void *data, calldata_t *cd)
+{
+	struct mp4_output *out = data;
+	const char *path = calldata_string(cd, "path");
+
+	/* The writer can hold this mutex while finalizing a split. Never make a
+	 * status query wait for it, or return bytes for a different segment. */
+	if (!path || pthread_mutex_trylock(&out->mutex) != 0)
+		return;
+
+	if (active(out) && out->path.array && strcmp(path, out->path.array) == 0)
+		calldata_set_int(cd, "bytes", (long long)out->cur_size);
+	pthread_mutex_unlock(&out->mutex);
+}
+
 static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *output, enum mp4_flavor flavor)
 {
 	struct mp4_output *out = bzalloc(sizeof(struct mp4_output));
@@ -216,6 +231,8 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, out);
 	proc_handler_add(ph, "void add_chapter(string chapter_name)", mp4_add_chapter_proc, out);
+	proc_handler_add(ph, "void get_current_file_payload(in string path, out int bytes)", get_current_file_payload,
+			 out);
 
 	UNUSED_PARAMETER(settings);
 	return out;
@@ -438,14 +455,14 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 
 	out->muxer = mp4_mux_create(out->output, &out->serializer, out->flags, out->muxer_flavor);
 
+	out->cur_size = 0;
+	out->start_time = pkt->dts_usec;
+
 	calldata_t cd = {0};
 	signal_handler_t *sh = obs_output_get_signal_handler(out->output);
 	calldata_set_string(&cd, "next_file", out->path.array);
 	signal_handler_signal(sh, "file_changed", &cd);
 	calldata_free(&cd);
-
-	out->cur_size = 0;
-	out->start_time = pkt->dts_usec;
 
 	return true;
 }

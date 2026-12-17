@@ -1072,7 +1072,9 @@ static void on_pipewire_remote_opened_cb(GObject *source, GAsyncResult *res, voi
 		return;
 	}
 
-	connection->obs_pw = obs_pipewire_connect_fd(pipewire_fd, &registry_events, connection);
+	connection->obs_pw = obs_pipewire_connect_fd(pipewire_fd, &registry_events, connection, NULL);
+	if (!connection->obs_pw)
+		return;
 
 	obs_pipewire_roundtrip(connection->obs_pw);
 }

@@ -26,6 +26,7 @@ target_sources(
   PRIVATE
     $<$<BOOL:${_HAS_PIPEWIRE_CAMERA}>:camera-portal.c>
     $<$<BOOL:${_HAS_PIPEWIRE_CAMERA}>:camera-portal.h>
+    capture-health.h
     formats.c
     formats.h
     linux-pipewire.c
@@ -42,3 +43,8 @@ target_include_directories(linux-pipewire PRIVATE ${libdrm_include_directories})
 target_link_libraries(linux-pipewire PRIVATE OBS::libobs OBS::glad PipeWire::PipeWire gio::gio)
 
 set_target_properties_obs(linux-pipewire PROPERTIES FOLDER plugins PREFIX "")
+
+if(ENABLE_UNIT_TESTS)
+  add_executable(test-pipewire-capture-health tests/test-capture-health.c)
+  add_test(NAME pipewire-capture-health COMMAND test-pipewire-capture-health)
+endif()

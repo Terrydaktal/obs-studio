@@ -20,12 +20,30 @@
 
 #pragma once
 
+#include "capture-health.h"
+
 #include <obs-module.h>
 
+#include <glib.h>
 #include <pipewire/pipewire.h>
 
 typedef struct _obs_pipewire obs_pipewire;
 typedef struct _obs_pipewire_stream obs_pipewire_stream;
+
+/* Owned by the portal source. The PipeWire connection must be destroyed before the watch. */
+struct obs_pipewire_capture_watch {
+	GMutex mutex;
+	struct obs_pipewire_capture_health health;
+};
+
+static inline void obs_pipewire_capture_watch_fail(struct obs_pipewire_capture_watch *watch)
+{
+	if (watch) {
+		g_mutex_lock(&watch->mutex);
+		obs_pipewire_capture_health_fail(&watch->health);
+		g_mutex_unlock(&watch->mutex);
+	}
+}
 
 struct obs_pipewire_connect_stream_info {
 	const char *stream_name;
@@ -42,7 +60,7 @@ struct obs_pipewire_connect_stream_info {
 };
 
 obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
-				      void *user_data);
+				      void *user_data, struct obs_pipewire_capture_watch *watch);
 struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw);
 void obs_pipewire_roundtrip(obs_pipewire *obs_pw);
 void obs_pipewire_destroy(obs_pipewire *obs_pw);

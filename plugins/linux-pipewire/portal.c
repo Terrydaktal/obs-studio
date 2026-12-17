@@ -134,6 +134,7 @@ static void portal_signal_call_free(struct portal_signal_call *call)
 	if (call->cancelled_id > 0)
 		g_signal_handler_disconnect(call->cancellable, call->cancelled_id);
 
+	g_clear_object(&call->cancellable);
 	g_clear_pointer(&call->request_path, bfree);
 	bfree(call);
 }

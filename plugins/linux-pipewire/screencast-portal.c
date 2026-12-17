@@ -48,6 +48,7 @@ struct screencast_portal_capture {
 
 	char *session_handle;
 	char *restore_token;
+	guint session_closed;
 
 	obs_source_t *source;
 	obs_data_t *settings;
@@ -57,7 +58,94 @@ struct screencast_portal_capture {
 
 	obs_pipewire *obs_pw;
 	obs_pipewire_stream *obs_pw_stream;
+	GMutex stream_mutex;
+	GCond stream_unused;
+	unsigned int stream_users;
+	struct obs_pipewire_capture_watch watch;
 };
+
+/* Rendering and source callbacks can run while the UI is retrying the capture. */
+static obs_pipewire_stream *borrow_capture_stream(struct screencast_portal_capture *capture)
+{
+	g_mutex_lock(&capture->stream_mutex);
+	obs_pipewire_stream *stream = capture->obs_pw_stream;
+	if (stream)
+		capture->stream_users++;
+	g_mutex_unlock(&capture->stream_mutex);
+	return stream;
+}
+
+static void return_capture_stream(struct screencast_portal_capture *capture)
+{
+	g_mutex_lock(&capture->stream_mutex);
+	if (--capture->stream_users == 0)
+		g_cond_signal(&capture->stream_unused);
+	g_mutex_unlock(&capture->stream_mutex);
+}
+
+/* An asynchronous method completion can outlive a retry or the source. */
+typedef struct {
+	obs_weak_source_t *source;
+	GCancellable *cancellable;
+	const char *error_context;
+} screencast_request;
+
+static screencast_request *screencast_request_new(struct screencast_portal_capture *capture, const char *error_context)
+{
+	screencast_request *request = bzalloc(sizeof(*request));
+	request->source = obs_source_get_weak_source(capture->source);
+	request->cancellable = g_object_ref(capture->cancellable);
+	request->error_context = error_context;
+	return request;
+}
+
+static void screencast_request_free(screencast_request *request)
+{
+	obs_weak_source_release(request->source);
+	g_object_unref(request->cancellable);
+	bfree(request);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(screencast_request, screencast_request_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(obs_source_t, obs_source_release)
+
+static obs_source_t *screencast_request_get_source(screencast_request *request)
+{
+	if (g_cancellable_is_cancelled(request->cancellable))
+		return NULL;
+	return obs_weak_source_get_source(request->source);
+}
+
+static void capture_response_failed(struct screencast_portal_capture *capture, const char *operation, uint32_t response)
+{
+	blog(LOG_WARNING, "[pipewire] %s (portal response: %u)", operation, response);
+	if (response == 1) {
+		g_mutex_lock(&capture->watch.mutex);
+		obs_pipewire_capture_health_reset(&capture->watch.health);
+		g_mutex_unlock(&capture->watch.mutex);
+	} else {
+		obs_pipewire_capture_watch_fail(&capture->watch);
+	}
+}
+
+static void on_portal_method_finished(GObject *source, GAsyncResult *res, void *data)
+{
+	g_autoptr(screencast_request) request = data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GVariant) result = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), res, &error);
+
+	if (!error || g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		return;
+
+	g_autoptr(obs_source_t) obs_source = screencast_request_get_source(request);
+	if (!obs_source)
+		return;
+
+	struct screencast_portal_capture *capture = obs_obj_get_data(obs_source);
+	blog(LOG_ERROR, "[pipewire] %s: %s", request->error_context, error->message);
+	obs_pipewire_capture_watch_fail(&capture->watch);
+	g_cancellable_cancel(request->cancellable);
+}
 
 /* ------------------------------------------------- */
 
@@ -154,34 +242,42 @@ static const char *capture_type_to_string(enum obs_portal_capture_type capture_t
 static void on_pipewire_remote_opened_cb(GObject *source, GAsyncResult *res, void *user_data)
 {
 	struct obs_pipewire_connect_stream_info connect_info;
-	struct screencast_portal_capture *capture;
+	g_autoptr(screencast_request) request = user_data;
 	g_autoptr(GUnixFDList) fd_list = NULL;
 	g_autoptr(GVariant) result = NULL;
 	g_autoptr(GError) error = NULL;
 	int pipewire_fd;
 	int fd_index;
 
-	capture = user_data;
 	result = g_dbus_proxy_call_with_unix_fd_list_finish(G_DBUS_PROXY(source), &fd_list, res, &error);
+	g_autoptr(obs_source_t) obs_source = screencast_request_get_source(request);
+	if (!obs_source)
+		return;
+
+	struct screencast_portal_capture *capture = obs_obj_get_data(obs_source);
 	if (error) {
-		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
 			blog(LOG_ERROR, "[pipewire] Error retrieving pipewire fd: %s", error->message);
+			obs_pipewire_capture_watch_fail(&capture->watch);
+		}
 		return;
 	}
 
-	g_variant_get(result, "(h)", &fd_index, &error);
+	g_variant_get(result, "(h)", &fd_index);
 
 	pipewire_fd = g_unix_fd_list_get(fd_list, fd_index, &error);
 	if (error) {
-		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-			blog(LOG_ERROR, "[pipewire] Error retrieving pipewire fd: %s", error->message);
+		blog(LOG_ERROR, "[pipewire] Error retrieving pipewire fd: %s", error->message);
+		obs_pipewire_capture_watch_fail(&capture->watch);
 		return;
 	}
 
-	capture->obs_pw = obs_pipewire_connect_fd(pipewire_fd, NULL, NULL);
+	capture->obs_pw = obs_pipewire_connect_fd(pipewire_fd, NULL, NULL, &capture->watch);
 
-	if (!capture->obs_pw)
+	if (!capture->obs_pw) {
+		obs_pipewire_capture_watch_fail(&capture->watch);
 		return;
+	}
 
 	connect_info = (struct obs_pipewire_connect_stream_info){
 		.stream_name = "OBS Studio",
@@ -193,8 +289,15 @@ static void on_pipewire_remote_opened_cb(GObject *source, GAsyncResult *res, voi
 			},
 	};
 
-	capture->obs_pw_stream =
+	obs_pipewire_stream *stream =
 		obs_pipewire_connect_stream(capture->obs_pw, capture->source, capture->pipewire_node, &connect_info);
+	g_mutex_lock(&capture->stream_mutex);
+	capture->obs_pw_stream = stream;
+	g_mutex_unlock(&capture->stream_mutex);
+	if (!stream) {
+		g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
+		obs_pipewire_capture_watch_fail(&capture->watch);
+	}
 }
 
 static void open_pipewire_remote(struct screencast_portal_capture *capture)
@@ -206,7 +309,7 @@ static void open_pipewire_remote(struct screencast_portal_capture *capture)
 	g_dbus_proxy_call_with_unix_fd_list(get_screencast_portal_proxy(), "OpenPipeWireRemote",
 					    g_variant_new("(oa{sv})", capture->session_handle, &builder),
 					    G_DBUS_CALL_FLAGS_NONE, -1, NULL, capture->cancellable,
-					    on_pipewire_remote_opened_cb, capture);
+					    on_pipewire_remote_opened_cb, screencast_request_new(capture, NULL));
 }
 
 /* ------------------------------------------------- */
@@ -224,11 +327,16 @@ static void on_start_response_received_cb(GVariant *parameters, void *user_data)
 	g_variant_get(parameters, "(u@a{sv})", &response, &result);
 
 	if (response != 0) {
-		blog(LOG_WARNING, "[pipewire] Failed to start screencast, denied or cancelled by user");
+		capture_response_failed(capture, "Screencast did not start", response);
 		return;
 	}
 
-	streams = g_variant_lookup_value(result, "streams", G_VARIANT_TYPE_ARRAY);
+	streams = g_variant_lookup_value(result, "streams", G_VARIANT_TYPE("a(ua{sv})"));
+	if (!streams || g_variant_n_children(streams) == 0) {
+		blog(LOG_WARNING, "[pipewire] The desktop portal returned no screencast stream");
+		obs_pipewire_capture_watch_fail(&capture->watch);
+		return;
+	}
 
 	g_variant_iter_init(&iter, streams);
 
@@ -242,15 +350,15 @@ static void on_start_response_received_cb(GVariant *parameters, void *user_data)
 		// response where more than one stream is attached, and only the
 		// last one is the one we're looking for. This is the only known
 		// buggy implementation, so let's at least try to make it work here.
-		for (size_t i = 0; i < n_streams - 1; i++) {
-			g_autoptr(GVariant) throwaway_properties = NULL;
-			uint32_t throwaway_pipewire_node;
-
-			g_variant_iter_loop(&iter, "(u@a{sv})", &throwaway_pipewire_node, &throwaway_properties);
-		}
+		for (size_t i = 0; i < n_streams - 1; i++)
+			g_variant_unref(g_variant_iter_next_value(&iter));
 	}
 
-	g_variant_iter_loop(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
+	g_variant_iter_next(&iter, "(u@a{sv})", &capture->pipewire_node, &stream_properties);
+
+	g_mutex_lock(&capture->watch.mutex);
+	obs_pipewire_capture_health_begin(&capture->watch.health, g_get_monotonic_time());
+	g_mutex_unlock(&capture->watch.mutex);
 
 	if (get_screencast_version() >= 4) {
 		g_autoptr(GVariant) restore_token = NULL;
@@ -267,21 +375,6 @@ static void on_start_response_received_cb(GVariant *parameters, void *user_data)
 	blog(LOG_INFO, "[pipewire] source selected, setting up screencast");
 
 	open_pipewire_remote(capture);
-}
-
-static void on_started_cb(GObject *source, GAsyncResult *res, void *user_data)
-{
-	UNUSED_PARAMETER(user_data);
-
-	g_autoptr(GVariant) result = NULL;
-	g_autoptr(GError) error = NULL;
-
-	result = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), res, &error);
-	if (error) {
-		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-			blog(LOG_ERROR, "[pipewire] Error selecting screencast source: %s", error->message);
-		return;
-	}
 }
 
 static void start(struct screencast_portal_capture *capture)
@@ -301,7 +394,8 @@ static void start(struct screencast_portal_capture *capture)
 
 	g_dbus_proxy_call(get_screencast_portal_proxy(), "Start",
 			  g_variant_new("(osa{sv})", capture->session_handle, "", &builder), G_DBUS_CALL_FLAGS_NONE, -1,
-			  capture->cancellable, on_started_cb, NULL);
+			  capture->cancellable, on_portal_method_finished,
+			  screencast_request_new(capture, "Error starting screencast"));
 
 	bfree(request_token);
 	bfree(request_path);
@@ -320,26 +414,11 @@ static void on_select_source_response_received_cb(GVariant *parameters, void *us
 	g_variant_get(parameters, "(u@a{sv})", &response, &ret);
 
 	if (response != 0) {
-		blog(LOG_WARNING, "[pipewire] Failed to select source, denied or cancelled by user");
+		capture_response_failed(capture, "Screencast source was not selected", response);
 		return;
 	}
 
 	start(capture);
-}
-
-static void on_source_selected_cb(GObject *source, GAsyncResult *res, void *user_data)
-{
-	UNUSED_PARAMETER(user_data);
-
-	g_autoptr(GVariant) result = NULL;
-	g_autoptr(GError) error = NULL;
-
-	result = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), res, &error);
-	if (error) {
-		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-			blog(LOG_ERROR, "[pipewire] Error selecting screencast source: %s", error->message);
-		return;
-	}
 }
 
 static void select_source(struct screencast_portal_capture *capture)
@@ -374,18 +453,46 @@ static void select_source(struct screencast_portal_capture *capture)
 		if (capture->restore_token && *capture->restore_token) {
 			g_variant_builder_add(&builder, "{sv}", "restore_token",
 					      g_variant_new_string(capture->restore_token));
+			/* The portal replaces the single-use grant in the Start response. */
+			g_clear_pointer(&capture->restore_token, bfree);
 		}
 	}
 
 	g_dbus_proxy_call(get_screencast_portal_proxy(), "SelectSources",
 			  g_variant_new("(oa{sv})", capture->session_handle, &builder), G_DBUS_CALL_FLAGS_NONE, -1,
-			  capture->cancellable, on_source_selected_cb, NULL);
+			  capture->cancellable, on_portal_method_finished,
+			  screencast_request_new(capture, "Error selecting screencast source"));
 
 	bfree(request_token);
 	bfree(request_path);
 }
 
 /* ------------------------------------------------- */
+
+static void on_session_closed_cb(GDBusConnection *connection, const char *sender, const char *path,
+				 const char *interface, const char *signal, GVariant *parameters, void *data)
+{
+	UNUSED_PARAMETER(connection);
+	UNUSED_PARAMETER(sender);
+	UNUSED_PARAMETER(interface);
+	UNUSED_PARAMETER(signal);
+	UNUSED_PARAMETER(parameters);
+
+	g_autoptr(obs_source_t) source = obs_weak_source_get_source(data);
+	if (!source)
+		return;
+
+	struct screencast_portal_capture *capture = obs_obj_get_data(source);
+	if (g_strcmp0(capture->session_handle, path) == 0 && capture->pipewire_node) {
+		blog(LOG_INFO, "[pipewire] Desktop portal closed the capture session");
+		obs_pipewire_capture_watch_fail(&capture->watch);
+	}
+}
+
+static void release_weak_source(void *data)
+{
+	obs_weak_source_release(data);
+}
 
 static void on_create_session_response_received_cb(GVariant *parameters, void *user_data)
 {
@@ -397,31 +504,26 @@ static void on_create_session_response_received_cb(GVariant *parameters, void *u
 	g_variant_get(parameters, "(u@a{sv})", &response, &result);
 
 	if (response != 0) {
-		blog(LOG_WARNING, "[pipewire] Failed to create session, denied or cancelled by user");
+		capture_response_failed(capture, "Screencast session was not created", response);
 		return;
 	}
 
 	blog(LOG_INFO, "[pipewire] Screencast session created");
 
 	session_handle_variant = g_variant_lookup_value(result, "session_handle", NULL);
-	capture->session_handle = g_variant_dup_string(session_handle_variant, NULL);
-
-	select_source(capture);
-}
-
-static void on_session_created_cb(GObject *source, GAsyncResult *res, void *user_data)
-{
-	UNUSED_PARAMETER(user_data);
-
-	g_autoptr(GVariant) result = NULL;
-	g_autoptr(GError) error = NULL;
-
-	result = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), res, &error);
-	if (error) {
-		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-			blog(LOG_ERROR, "[pipewire] Error creating screencast session: %s", error->message);
+	if (!session_handle_variant || (!g_variant_is_of_type(session_handle_variant, G_VARIANT_TYPE_STRING) &&
+					!g_variant_is_of_type(session_handle_variant, G_VARIANT_TYPE_OBJECT_PATH))) {
+		obs_pipewire_capture_watch_fail(&capture->watch);
 		return;
 	}
+
+	capture->session_handle = g_variant_dup_string(session_handle_variant, NULL);
+	capture->session_closed = g_dbus_connection_signal_subscribe(
+		portal_get_dbus_connection(), "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Session",
+		"Closed", capture->session_handle, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_session_closed_cb,
+		obs_source_get_weak_source(capture->source), release_weak_source);
+
+	select_source(capture);
 }
 
 static void create_session(struct screencast_portal_capture *capture)
@@ -441,7 +543,8 @@ static void create_session(struct screencast_portal_capture *capture)
 	g_variant_builder_add(&builder, "{sv}", "session_handle_token", g_variant_new_string(session_token));
 
 	g_dbus_proxy_call(get_screencast_portal_proxy(), "CreateSession", g_variant_new("(a{sv})", &builder),
-			  G_DBUS_CALL_FLAGS_NONE, -1, capture->cancellable, on_session_created_cb, NULL);
+			  G_DBUS_CALL_FLAGS_NONE, -1, capture->cancellable, on_portal_method_finished,
+			  screencast_request_new(capture, "Error creating screencast session"));
 
 	bfree(session_token);
 	bfree(request_token);
@@ -457,11 +560,15 @@ static gboolean init_screencast_capture(struct screencast_portal_capture *captur
 
 	capture->cancellable = g_cancellable_new();
 	connection = portal_get_dbus_connection();
-	if (!connection)
+	if (!connection) {
+		obs_pipewire_capture_watch_fail(&capture->watch);
 		return FALSE;
+	}
 	proxy = get_screencast_portal_proxy();
-	if (!proxy)
+	if (!proxy) {
+		obs_pipewire_capture_watch_fail(&capture->watch);
 		return FALSE;
+	}
 
 	blog(LOG_INFO, "PipeWire initialized");
 
@@ -470,19 +577,28 @@ static gboolean init_screencast_capture(struct screencast_portal_capture *captur
 	return TRUE;
 }
 
-static bool reload_session_cb(obs_properties_t *properties, obs_property_t *property, void *data)
+static void stop_screencast_capture(struct screencast_portal_capture *capture)
 {
-	UNUSED_PARAMETER(properties);
-	UNUSED_PARAMETER(property);
+	if (capture->cancellable)
+		g_cancellable_cancel(capture->cancellable);
+	g_clear_object(&capture->cancellable);
 
-	struct screencast_portal_capture *capture = data;
+	if (capture->session_closed) {
+		g_dbus_connection_signal_unsubscribe(portal_get_dbus_connection(), capture->session_closed);
+		capture->session_closed = 0;
+	}
 
-	g_clear_pointer(&capture->restore_token, bfree);
-	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
+	/* Stop lending the stream before waiting; don't hold graphics or the PipeWire loop lock here. */
+	g_mutex_lock(&capture->stream_mutex);
+	obs_pipewire_stream *stream = capture->obs_pw_stream;
+	capture->obs_pw_stream = NULL;
+	while (capture->stream_users)
+		g_cond_wait(&capture->stream_unused, &capture->stream_mutex);
+	g_mutex_unlock(&capture->stream_mutex);
+	obs_pipewire_stream_destroy(stream);
 	g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
 
 	if (capture->session_handle) {
-		blog(LOG_DEBUG, "[pipewire] Cleaning previous session %s", capture->session_handle);
 		g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
 				       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL, NULL,
 				       G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
@@ -490,9 +606,46 @@ static bool reload_session_cb(obs_properties_t *properties, obs_property_t *prop
 		g_clear_pointer(&capture->session_handle, g_free);
 	}
 
+	capture->pipewire_node = 0;
+	g_mutex_lock(&capture->watch.mutex);
+	obs_pipewire_capture_health_reset(&capture->watch.health);
+	g_mutex_unlock(&capture->watch.mutex);
+}
+
+static void restart_screencast_capture(struct screencast_portal_capture *capture, bool reselect)
+{
+	stop_screencast_capture(capture);
+	if (reselect)
+		g_clear_pointer(&capture->restore_token, bfree);
 	init_screencast_capture(capture);
+}
+
+static bool reload_session_cb(obs_properties_t *properties, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(properties);
+	UNUSED_PARAMETER(property);
+
+	restart_screencast_capture(data, true);
 
 	return false;
+}
+
+static void get_capture_status(void *data, calldata_t *call)
+{
+	struct screencast_portal_capture *capture = data;
+	g_mutex_lock(&capture->watch.mutex);
+	enum obs_pipewire_capture_status status =
+		obs_pipewire_capture_health_status(&capture->watch.health, g_get_monotonic_time());
+	g_mutex_unlock(&capture->watch.mutex);
+	calldata_set_int(call, "status", status);
+}
+
+/* Called from the OBS source toolbar on the UI thread. */
+static void retry_capture(void *data, calldata_t *call)
+{
+	UNUSED_PARAMETER(call);
+	blog(LOG_INFO, "[pipewire] Retrying this capture source");
+	restart_screencast_capture(data, false);
 }
 
 /* obs_source_info methods */
@@ -509,48 +662,38 @@ static const char *screencast_portal_window_capture_get_name(void *data)
 	return obs_module_text("PipeWireWindowCapture");
 }
 
-static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
+static void *create_screencast_capture(obs_data_t *settings, obs_source_t *source, enum obs_portal_capture_type type)
 {
-	struct screencast_portal_capture *capture;
-
-	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_MONITOR;
+	struct screencast_portal_capture *capture = bzalloc(sizeof(*capture));
+	capture->capture_type = type;
 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
 	capture->source = source;
+	g_mutex_init(&capture->stream_mutex);
+	g_cond_init(&capture->stream_unused);
+	g_mutex_init(&capture->watch.mutex);
 
+	proc_handler_t *handler = obs_source_get_proc_handler(source);
+	proc_handler_add(handler, "void get_capture_status(out int status)", get_capture_status, capture);
+	proc_handler_add(handler, "void retry_capture()", retry_capture, capture);
 	init_screencast_capture(capture);
 
 	return capture;
 }
+
+static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
+{
+	return create_screencast_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_MONITOR);
+}
+
 static void *screencast_portal_window_capture_create(obs_data_t *settings, obs_source_t *source)
 {
-	struct screencast_portal_capture *capture;
-
-	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_WINDOW;
-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
-	capture->source = source;
-
-	init_screencast_capture(capture);
-
-	return capture;
+	return create_screencast_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_WINDOW);
 }
 
 static void *screencast_portal_capture_create(obs_data_t *settings, obs_source_t *source)
 {
-	struct screencast_portal_capture *capture;
-
-	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_UNIFIED;
-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
-	capture->source = source;
-
-	init_screencast_capture(capture);
-
-	return capture;
+	return create_screencast_capture(settings, source, OBS_PORTAL_CAPTURE_TYPE_UNIFIED);
 }
 
 static void screencast_portal_capture_destroy(void *data)
@@ -560,20 +703,11 @@ static void screencast_portal_capture_destroy(void *data)
 	if (!capture)
 		return;
 
-	if (capture->session_handle) {
-		g_dbus_connection_call(portal_get_dbus_connection(), "org.freedesktop.portal.Desktop",
-				       capture->session_handle, "org.freedesktop.portal.Session", "Close", NULL, NULL,
-				       G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
-
-		g_clear_pointer(&capture->session_handle, g_free);
-	}
-
+	stop_screencast_capture(capture);
 	g_clear_pointer(&capture->restore_token, bfree);
-
-	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
-	obs_pipewire_destroy(capture->obs_pw);
-	g_cancellable_cancel(capture->cancellable);
-	g_clear_object(&capture->cancellable);
+	g_mutex_clear(&capture->watch.mutex);
+	g_cond_clear(&capture->stream_unused);
+	g_mutex_clear(&capture->stream_mutex);
 	bfree(capture);
 }
 
@@ -623,52 +757,76 @@ static void screencast_portal_capture_update(void *data, obs_data_t *settings)
 
 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
 
-	if (capture->obs_pw_stream)
-		obs_pipewire_stream_set_cursor_visible(capture->obs_pw_stream, capture->cursor_visible);
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (stream) {
+		obs_pipewire_stream_set_cursor_visible(stream, capture->cursor_visible);
+		return_capture_stream(capture);
+	}
 }
 
 static void screencast_portal_capture_show(void *data)
 {
 	struct screencast_portal_capture *capture = data;
 
-	if (capture->obs_pw_stream)
-		obs_pipewire_stream_show(capture->obs_pw_stream);
+	g_mutex_lock(&capture->watch.mutex);
+	obs_pipewire_capture_health_set_visible(&capture->watch.health, true, g_get_monotonic_time());
+	g_mutex_unlock(&capture->watch.mutex);
+
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (stream) {
+		obs_pipewire_stream_show(stream);
+		return_capture_stream(capture);
+	}
 }
 
 static void screencast_portal_capture_hide(void *data)
 {
 	struct screencast_portal_capture *capture = data;
 
-	if (capture->obs_pw_stream)
-		obs_pipewire_stream_hide(capture->obs_pw_stream);
+	g_mutex_lock(&capture->watch.mutex);
+	obs_pipewire_capture_health_set_visible(&capture->watch.health, false, g_get_monotonic_time());
+	g_mutex_unlock(&capture->watch.mutex);
+
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (stream) {
+		obs_pipewire_stream_hide(stream);
+		return_capture_stream(capture);
+	}
 }
 
 static uint32_t screencast_portal_capture_get_width(void *data)
 {
 	struct screencast_portal_capture *capture = data;
 
-	if (capture->obs_pw_stream)
-		return obs_pipewire_stream_get_width(capture->obs_pw_stream);
-	else
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (!stream)
 		return 0;
+	uint32_t width = obs_pipewire_stream_get_width(stream);
+	return_capture_stream(capture);
+	return width;
 }
 
 static uint32_t screencast_portal_capture_get_height(void *data)
 {
 	struct screencast_portal_capture *capture = data;
 
-	if (capture->obs_pw_stream)
-		return obs_pipewire_stream_get_height(capture->obs_pw_stream);
-	else
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (!stream)
 		return 0;
+	uint32_t height = obs_pipewire_stream_get_height(stream);
+	return_capture_stream(capture);
+	return height;
 }
 
 static void screencast_portal_capture_video_render(void *data, gs_effect_t *effect)
 {
 	struct screencast_portal_capture *capture = data;
 
-	if (capture->obs_pw_stream)
-		obs_pipewire_stream_video_render(capture->obs_pw_stream, effect);
+	obs_pipewire_stream *stream = borrow_capture_stream(capture);
+	if (stream) {
+		obs_pipewire_stream_video_render(stream, effect);
+		return_capture_stream(capture);
+	}
 }
 
 void screencast_portal_load(void)

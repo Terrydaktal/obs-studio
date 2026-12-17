@@ -81,6 +81,7 @@ struct _obs_pipewire {
 	int pipewire_fd;
 
 	struct pw_thread_loop *thread_loop;
+	bool thread_loop_started;
 	struct pw_context *context;
 
 	struct pw_core *core;
@@ -93,6 +94,7 @@ struct _obs_pipewire {
 	struct spa_hook registry_listener;
 
 	GPtrArray *streams;
+	struct obs_pipewire_capture_watch *capture_watch;
 };
 
 struct _obs_pipewire_stream {
@@ -126,6 +128,7 @@ struct _obs_pipewire_stream {
 
 	struct obs_video_info video_info;
 	bool negotiated;
+	bool first_frame_imported;
 
 	DARRAY(struct format_info) format_info;
 
@@ -178,10 +181,8 @@ static void update_pw_versions(obs_pipewire *obs_pw, const char *version)
 
 static void teardown_pipewire(obs_pipewire *obs_pw)
 {
-	if (obs_pw->thread_loop) {
-		pw_thread_loop_wait(obs_pw->thread_loop);
+	if (obs_pw->thread_loop_started)
 		pw_thread_loop_stop(obs_pw->thread_loop);
-	}
 
 	if (obs_pw->registry) {
 		pw_proxy_destroy((struct pw_proxy *)obs_pw->registry);
@@ -191,9 +192,9 @@ static void teardown_pipewire(obs_pipewire *obs_pw)
 	g_clear_pointer(&obs_pw->context, pw_context_destroy);
 	g_clear_pointer(&obs_pw->thread_loop, pw_thread_loop_destroy);
 
-	if (obs_pw->pipewire_fd > 0) {
+	if (obs_pw->pipewire_fd >= 0) {
 		close(obs_pw->pipewire_fd);
-		obs_pw->pipewire_fd = 0;
+		obs_pw->pipewire_fd = -1;
 	}
 }
 
@@ -554,7 +555,7 @@ static void renegotiate_format(void *data, uint64_t expirations)
 	struct spa_pod_builder pod_builder = SPA_POD_BUILDER_INIT(params_buffer, sizeof(params_buffer));
 	uint32_t n_params;
 	if (!build_format_params(obs_pw_stream, &pod_builder, &params, &n_params)) {
-		teardown_pipewire(obs_pw);
+		pw_stream_set_error(obs_pw_stream->stream, -EIO, "No compatible video formats");
 		pw_thread_loop_unlock(obs_pw->thread_loop);
 		return;
 	}
@@ -856,8 +857,22 @@ static void process_video_sync(obs_pipewire_stream *obs_pw_stream)
 							   (const uint8_t **)&buffer->datas[0].data, GS_DYNAMIC);
 	}
 
+	if (!obs_pw_stream->texture)
+		goto read_metadata;
+
 	if (obs_pw_video_format.swap_red_blue)
 		swap_texture_red_blue(obs_pw_stream->texture);
+
+	/* The negotiated size and stream state don't prove we imported a picture. */
+	if (obs_pw->capture_watch && !obs_pw_stream->first_frame_imported) {
+		obs_pw_stream->first_frame_imported = true;
+		struct obs_pipewire_capture_watch *watch = obs_pw->capture_watch;
+		g_mutex_lock(&watch->mutex);
+		bool first_frame = obs_pipewire_capture_health_frame(&watch->health);
+		g_mutex_unlock(&watch->mutex);
+		if (first_frame)
+			blog(LOG_INFO, "[pipewire] First usable capture frame imported");
+	}
 
 	/* Video Crop */
 	region = spa_buffer_find_meta_data(buffer, SPA_META_VideoCrop, sizeof(*region));
@@ -1065,12 +1080,12 @@ static void on_param_changed_cb(void *user_data, uint32_t id, const struct spa_p
 static void on_state_changed_cb(void *user_data, enum pw_stream_state old, enum pw_stream_state state,
 				const char *error)
 {
-	UNUSED_PARAMETER(old);
-
 	obs_pipewire_stream *obs_pw_stream = user_data;
 
 	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
 	     pw_stream_state_as_string(state), error ? error : "none");
+	if (state == PW_STREAM_STATE_ERROR || (state == PW_STREAM_STATE_UNCONNECTED && old >= PW_STREAM_STATE_PAUSED))
+		obs_pipewire_capture_watch_fail(obs_pw_stream->obs_pw->capture_watch);
 }
 
 static const struct pw_stream_events stream_events = {
@@ -1093,6 +1108,9 @@ static void on_core_error_cb(void *user_data, uint32_t id, int seq, int res, con
 
 	blog(LOG_ERROR, "[pipewire] Error id:%u seq:%d res:%d (%s): %s", id, seq, res, spa_strerror(res), message);
 
+	if (id == PW_ID_CORE && res == -EPIPE)
+		obs_pipewire_capture_watch_fail(obs_pw->capture_watch);
+
 	pw_thread_loop_signal(obs_pw->thread_loop, FALSE);
 }
 
@@ -1114,20 +1132,25 @@ static const struct pw_core_events core_events = {
 /* obs_source_info methods */
 
 obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_events *registry_events,
-				      void *user_data)
+				      void *user_data, struct obs_pipewire_capture_watch *watch)
 {
 	obs_pipewire *obs_pw;
 
 	obs_pw = bzalloc(sizeof(obs_pipewire));
 	obs_pw->pipewire_fd = pipewire_fd;
+	obs_pw->capture_watch = watch;
 	obs_pw->thread_loop = pw_thread_loop_new("PipeWire thread loop", NULL);
+	if (!obs_pw->thread_loop)
+		goto fail;
 	obs_pw->context = pw_context_new(pw_thread_loop_get_loop(obs_pw->thread_loop), NULL, 0);
+	if (!obs_pw->context)
+		goto fail;
 
 	if (pw_thread_loop_start(obs_pw->thread_loop) < 0) {
 		blog(LOG_WARNING, "Error starting threaded mainloop");
-		bfree(obs_pw);
-		return NULL;
+		goto fail;
 	}
+	obs_pw->thread_loop_started = true;
 
 	pw_thread_loop_lock(obs_pw->thread_loop);
 
@@ -1136,8 +1159,7 @@ obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_
 	if (!obs_pw->core) {
 		blog(LOG_WARNING, "Error creating PipeWire core: %m");
 		pw_thread_loop_unlock(obs_pw->thread_loop);
-		bfree(obs_pw);
-		return NULL;
+		goto fail;
 	}
 
 	pw_core_add_listener(obs_pw->core, &obs_pw->core_listener, &core_events, obs_pw);
@@ -1158,6 +1180,11 @@ obs_pipewire *obs_pipewire_connect_fd(int pipewire_fd, const struct pw_registry_
 	obs_pw->streams = g_ptr_array_new();
 
 	return obs_pw;
+
+fail:
+	teardown_pipewire(obs_pw);
+	bfree(obs_pw);
+	return NULL;
 }
 
 struct pw_registry *obs_pipewire_get_registry(obs_pipewire *obs_pw)
@@ -1219,16 +1246,6 @@ obs_pipewire_stream *obs_pipewire_connect_stream(obs_pipewire *obs_pw, obs_sourc
 
 	pw_thread_loop_lock(obs_pw->thread_loop);
 
-	/* Signal to renegotiate */
-	obs_pw_stream->reneg =
-		pw_loop_add_event(pw_thread_loop_get_loop(obs_pw->thread_loop), renegotiate_format, obs_pw_stream);
-	blog(LOG_DEBUG, "[pipewire] registered event %p", obs_pw_stream->reneg);
-
-	/* Stream */
-	obs_pw_stream->stream = pw_stream_new(obs_pw->core, connect_info->stream_name, connect_info->stream_properties);
-	pw_stream_add_listener(obs_pw_stream->stream, &obs_pw_stream->stream_listener, &stream_events, obs_pw_stream);
-	blog(LOG_INFO, "[pipewire] Created stream %p", obs_pw_stream->stream);
-
 	/* Stream parameters */
 	pod_builder = SPA_POD_BUILDER_INIT(params_buffer, sizeof(params_buffer));
 
@@ -1236,19 +1253,40 @@ obs_pipewire_stream *obs_pipewire_connect_stream(obs_pipewire *obs_pw, obs_sourc
 
 	if (!build_format_params(obs_pw_stream, &pod_builder, &params, &n_params)) {
 		pw_thread_loop_unlock(obs_pw->thread_loop);
+		pw_properties_free(connect_info->stream_properties);
+		clear_format_info(obs_pw_stream);
 		bfree(obs_pw_stream);
 		return NULL;
 	}
 
-	pw_stream_connect(obs_pw_stream->stream, PW_DIRECTION_INPUT, pipewire_node,
-			  PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, n_params);
+	obs_pw_stream->stream = pw_stream_new(obs_pw->core, connect_info->stream_name, connect_info->stream_properties);
+	if (!obs_pw_stream->stream) {
+		pw_thread_loop_unlock(obs_pw->thread_loop);
+		bfree(params);
+		clear_format_info(obs_pw_stream);
+		bfree(obs_pw_stream);
+		return NULL;
+	}
 
-	blog(LOG_INFO, "[pipewire] Playing stream %p", obs_pw_stream->stream);
+	obs_pw_stream->reneg =
+		pw_loop_add_event(pw_thread_loop_get_loop(obs_pw->thread_loop), renegotiate_format, obs_pw_stream);
+	pw_stream_add_listener(obs_pw_stream->stream, &obs_pw_stream->stream_listener, &stream_events, obs_pw_stream);
+	blog(LOG_INFO, "[pipewire] Created stream %p", obs_pw_stream->stream);
+	g_ptr_array_add(obs_pw->streams, obs_pw_stream);
+
+	int ret = pw_stream_connect(obs_pw_stream->stream, PW_DIRECTION_INPUT, pipewire_node,
+				    PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, n_params);
 
 	pw_thread_loop_unlock(obs_pw->thread_loop);
 	bfree(params);
 
-	g_ptr_array_add(obs_pw->streams, obs_pw_stream);
+	if (ret < 0) {
+		blog(LOG_ERROR, "[pipewire] Could not connect capture stream: %s", spa_strerror(ret));
+		obs_pipewire_stream_destroy(obs_pw_stream);
+		return NULL;
+	}
+
+	blog(LOG_INFO, "[pipewire] Playing stream %p", obs_pw_stream->stream);
 
 	return obs_pw_stream;
 }
@@ -1410,16 +1448,21 @@ void obs_pipewire_stream_destroy(obs_pipewire_stream *obs_pw_stream)
 
 	g_ptr_array_remove(obs_pw_stream->obs_pw->streams, obs_pw_stream);
 
+	pw_thread_loop_lock(obs_pw_stream->obs_pw->thread_loop);
+	if (obs_pw_stream->reneg)
+		pw_loop_destroy_source(pw_thread_loop_get_loop(obs_pw_stream->obs_pw->thread_loop),
+				       obs_pw_stream->reneg);
+	if (obs_pw_stream->stream) {
+		spa_hook_remove(&obs_pw_stream->stream_listener);
+		pw_stream_disconnect(obs_pw_stream->stream);
+	}
+	g_clear_pointer(&obs_pw_stream->stream, pw_stream_destroy);
+	pw_thread_loop_unlock(obs_pw_stream->obs_pw->thread_loop);
+
 	obs_enter_graphics();
 	g_clear_pointer(&obs_pw_stream->cursor.texture, gs_texture_destroy);
 	g_clear_pointer(&obs_pw_stream->texture, gs_texture_destroy);
 	obs_leave_graphics();
-
-	pw_thread_loop_lock(obs_pw_stream->obs_pw->thread_loop);
-	if (obs_pw_stream->stream)
-		pw_stream_disconnect(obs_pw_stream->stream);
-	g_clear_pointer(&obs_pw_stream->stream, pw_stream_destroy);
-	pw_thread_loop_unlock(obs_pw_stream->obs_pw->thread_loop);
 
 	g_clear_fd(&obs_pw_stream->sync.acquire_syncobj_fd, NULL);
 	g_clear_fd(&obs_pw_stream->sync.release_syncobj_fd, NULL);

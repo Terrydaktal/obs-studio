@@ -1006,12 +1006,14 @@ private:
 	bool recordingStarted = false;
 	bool isRecordingPausable = false;
 	bool recordingPaused = false;
+	bool confirmingCaptureBeforeRecording = false;
 	QString lastSavedRecordingPath;
 	QMetaObject::Connection recordingRemuxConnection;
 
 	void AutoRemux(QString input, bool no_show = false);
 	void SetLastSavedRecording(const QString &path);
 	void UpdateIsRecordingPausable();
+	void StartRecordingManually();
 
 	bool LowDiskSpace();
 	void DiskSpaceMessage();

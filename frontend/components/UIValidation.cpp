@@ -1,9 +1,11 @@
 #include "UIValidation.hpp"
 
 #include <OBSApp.hpp>
+#include <utility/PipeWireCapture.hpp>
 
 #include <QMessageBox>
 #include <QPushButton>
+#include <QStringList>
 
 #include "moc_UIValidation.cpp"
 
@@ -57,6 +59,32 @@ bool UIValidation::NoSourcesConfirmation(QWidget *parent)
 	} else {
 		return true;
 	}
+}
+
+bool UIValidation::PipeWireCaptureConfirmation(QWidget *parent, obs_source_t *programSource)
+{
+	const auto unready = PipeWireCapture::GetUnreadySources(programSource);
+	if (unready.empty()) {
+		return true;
+	}
+
+	QStringList names;
+	for (const auto &source : unready) {
+		names.append(QString::fromUtf8(obs_source_get_name(source)));
+	}
+
+	QMessageBox warning(parent);
+	warning.setIcon(QMessageBox::Warning);
+	warning.setWindowTitle(QTStr("ConfirmPipeWireRecording.Title"));
+	warning.setTextFormat(Qt::PlainText);
+	warning.setText(QTStr("ConfirmPipeWireRecording.Text"));
+	warning.setDetailedText(names.join('\n'));
+	auto *record = warning.addButton(QTStr("ConfirmPipeWireRecording.RecordAnyway"), QMessageBox::AcceptRole);
+	auto *cancel = warning.addButton(QMessageBox::Cancel);
+	warning.setDefaultButton(cancel);
+	warning.setEscapeButton(cancel);
+	warning.exec();
+	return warning.clickedButton() == record;
 }
 
 StreamSettingsAction UIValidation::StreamSettingsConfirmation(QWidget *parent, OBSService service)

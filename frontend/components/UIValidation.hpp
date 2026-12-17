@@ -18,6 +18,7 @@ public:
 	 * box notifying there are no video sources Returns true if user clicks
 	 * "Yes" Returns false if user clicks "No" */
 	static bool NoSourcesConfirmation(QWidget *parent);
+	static bool PipeWireCaptureConfirmation(QWidget *parent, obs_source_t *programSource);
 
 	/* Check streaming requirements, shows warning with options to open
 	 * settings, cancel stream, or attempt connection anyways.  If setup

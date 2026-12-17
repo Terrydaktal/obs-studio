@@ -27,6 +27,7 @@
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QProcess>
+#include <QScopedValueRollback>
 
 void OBSBasic::on_actionShow_Recordings_triggered()
 {
@@ -349,6 +350,22 @@ void OBSBasic::RecordActionTriggered()
 			return;
 		}
 
+		StartRecordingManually();
+	}
+}
+
+void OBSBasic::StartRecordingManually()
+{
+	if (!outputHandler || outputHandler->RecordingActive() || disableOutputsRef ||
+	    confirmingCaptureBeforeRecording) {
+		return;
+	}
+
+	// Start at the actual video output, which may have a transition or a private
+	// Program scene copy in Studio Mode. The selected preview can be unrelated.
+	OBSSourceAutoRelease programSource = obs_get_output_source(0);
+	QScopedValueRollback<bool> confirming(confirmingCaptureBeforeRecording, true);
+	if (UIValidation::PipeWireCaptureConfirmation(this, programSource)) {
 		StartRecording();
 	}
 }

@@ -163,8 +163,17 @@ void OBSBasic::CreateHotkeys()
 	recordingHotkeys = obs_hotkey_pair_register_frontend(
 		"OBSBasic.StartRecording", Str("Basic.Main.StartRecording"), "OBSBasic.StopRecording",
 		Str("Basic.Main.StopRecording"),
-		MAKE_CALLBACK(!basic.outputHandler->RecordingActive() && !basic.recordingStarted, basic.StartRecording,
-			      "Starting recording"),
+		[](void *data, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			OBSBasic &basic = *static_cast<OBSBasic *>(data);
+			if (!pressed || basic.outputHandler->RecordingActive() || basic.recordingStarted) {
+				return false;
+			}
+			// The routed hotkey callback holds libobs's hotkey lock. Open any
+			// recording confirmation after the callback has returned.
+			blog(LOG_INFO, "Recording start requested due to hotkey");
+			QMetaObject::invokeMethod(&basic, &OBSBasic::StartRecordingManually, Qt::QueuedConnection);
+			return true;
+		},
 		MAKE_CALLBACK(basic.outputHandler->RecordingActive() && basic.recordingStarted, basic.StopRecording,
 			      "Stopping recording"),
 		this, this);

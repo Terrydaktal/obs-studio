@@ -2,6 +2,8 @@
 
 #include <obs.hpp>
 
+#include <vector>
+
 namespace PipeWireCapture {
 
 enum class Status : long long {
@@ -14,5 +16,6 @@ enum class Status : long long {
 
 Status GetStatus(obs_source_t *source);
 void Retry(obs_source_t *source);
+std::vector<OBSSource> GetUnreadySources(obs_source_t *programSource);
 
 } // namespace PipeWireCapture
